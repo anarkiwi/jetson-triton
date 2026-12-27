@@ -56,17 +56,26 @@ command compiles natively.
 
 ## Release flow
 
-`.github/workflows/release.yml` mirrors the jetson-pytorch one:
+The workflows mirror the jetson-pytorch ones:
 
-1. Push a tag (`vX.Y.Z`) to trigger the workflow.
-2. Workflow builds + pushes to Docker Hub as
-   `anarkiwi/jetson-triton:vX.Y.Z`.
-3. Branch `main` publishes as `anarkiwi/jetson-triton:latest`.
+1. `upstream-bump` checks daily for a new `anarkiwi/jetson-pytorch`
+   release, builds and smoke tests against it, and opens a pull request
+   naming the triton commit pytorch pins at that version.
+2. Merging it makes `docker-release` publish
+   `anarkiwi/jetson-triton:vX.Y.Z` and `:latest` to Docker Hub and create
+   the `vX.Y.Z` GitHub release.
+
+Pushing a `vX.Y.Z` tag still publishes that version by hand.
+
+A failed bump is retried the next day. Once its pull request is open the
+bump is skipped until the branch `upstream-vX.Y.Z` is deleted. It needs
+"Allow GitHub Actions to create and approve pull requests" enabled in the
+repository's Actions settings.
 
 Required secrets in the repo's `release` environment:
 
 * `DOCKER_USERNAME`
-* `DOCKER_PASSWORD`
+* `DOCKER_TOKEN`
 
 ## Build DAG
 
