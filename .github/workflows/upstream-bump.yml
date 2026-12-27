@@ -1,0 +1,120 @@
+name: upstream-bump
+
+# Opens a pull request when jetson-pytorch publishes a new release. The
+# triton commit is the one pytorch pins at that version, so this is also
+# the only time triton changes; triton's own releases are not tracked.
+on:
+  schedule:
+    - cron: '53 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  bump:
+    if: github.repository == 'anarkiwi/jetson-triton'
+    # Same runner and build args as release.yml, so the layers cached
+    # here are the ones the release reuses after the merge.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check upstream release
+        id: up
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          skip() { echo "$1"; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          version=$(gh api repos/anarkiwi/jetson-pytorch/releases/latest -q .tag_name)
+          current=$(sed -n 's/^ARG PYTORCH_VERSION="\(.*\)"$/\1/p' Dockerfile)
+          test -n "$current"
+          grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' <<< "$version" \
+            || { echo "unexpected anarkiwi/jetson-pytorch release: $version" >&2; exit 1; }
+          newest=$(printf '%s\n' "$current" "$version" | sort -V | tail -n1)
+          if [ "$version" = "$current" ] || [ "$newest" = "$current" ]; then
+            skip "$current is up to date (upstream $version)"
+          fi
+          # The build takes hours, so do not repeat it daily while the
+          # pull request waits to be merged.
+          branch=$(git ls-remote --heads origin "refs/heads/upstream-$version")
+          [ -z "$branch" ] || skip "branch upstream-$version already exists"
+          # A release made by hand exists before its image does.
+          docker buildx imagetools inspect "anarkiwi/jetson-pytorch:$version" > /dev/null \
+            || skip "anarkiwi/jetson-pytorch:$version is not available yet"
+          pin=$(curl -fsSL "https://raw.githubusercontent.com/pytorch/pytorch/$version/.ci/docker/ci_commit_pins/triton.txt")
+          test -n "$pin"
+          sed -i "s/${current//./\\.}/$version/g" Dockerfile build.sh README.md
+          grep -qx "ARG PYTORCH_VERSION=\"$version\"" Dockerfile
+          echo "$current -> $version"
+          {
+            echo "version=$version"
+            echo "pin=$pin"
+            echo "changed=true"
+          } >> "$GITHUB_OUTPUT"
+
+      # Pull requests opened with GITHUB_TOKEN do not start workflow runs,
+      # so the new version is built and tested here instead.
+      - name: Set up Docker Buildx
+        if: steps.up.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      # Separate from the load below so the cache is saved even if the
+      # load or the smoke test fails.
+      - name: Build
+        if: steps.up.outputs.changed == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            PYTORCH_VERSION=${{ steps.up.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Load image
+        if: steps.up.outputs.changed == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: jetson-triton:bump
+          build-args: |
+            PYTORCH_VERSION=${{ steps.up.outputs.version }}
+          cache-from: type=gha
+
+      - name: Smoke test
+        if: steps.up.outputs.changed == 'true'
+        run: |
+          set -eu
+          docker run --rm jetson-triton:bump python3 /smoke_test.py
+          docker run --rm jetson-triton:bump python3 /triton_smoke_test.py
+
+      - name: Open pull request
+        if: steps.up.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: upstream-${{ steps.up.outputs.version }}
+          commit-message: "Track jetson-pytorch onto pytorch ${{ steps.up.outputs.version }}"
+          title: "Track jetson-pytorch onto pytorch ${{ steps.up.outputs.version }}"
+          body: |
+            Build on `anarkiwi/jetson-pytorch:${{ steps.up.outputs.version }}` with the triton commit
+            that pytorch version pins,
+            [`${{ steps.up.outputs.pin }}`](https://github.com/triton-lang/triton/commit/${{ steps.up.outputs.pin }}).
+
+            Built and smoke tested (no GPU) in
+            [this run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Run the GPU tests on a real Orin before trusting the release.
+
+            Merging publishes `anarkiwi/jetson-triton:${{ steps.up.outputs.version }}`
+            and `:latest`, and creates the matching GitHub release. If that
+            release already exists, only `:latest` is updated.
+          delete-branch: true
